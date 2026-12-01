@@ -18,8 +18,10 @@ from app.auto_offer import (
     can_send_today,
     daily_budget,
     enqueue,
-    ranked_candidates,
-    ready_lane,
+    FAST_OFFERS_LIMIT,
+    is_fresh_profile,
+    ready_candidates,
+    update_queued_offers,
     remove_candidate,
     duration_for,
     is_auto_enabled,
@@ -73,7 +75,6 @@ FRESH_TIME_LEFT_MIN_SEC = 2 * 86400      # ≥ 2 дня — заказ скор�
 LATE_OFFERS_MIN = 30
 LATE_TIME_LEFT_MAX_SEC = 12 * 3600       # < 12 ч — приём почти закрыт
 LOW_QUOTA_THRESHOLD = 5                  # при ≤5 оставшихся квот не тратимся на 🔴
-FAST_OFFERS_LIMIT = 20
 LARGE_OFFERS_LIMIT = 25
 
 
@@ -661,57 +662,59 @@ async def _current_queue_offers(kwork, token, candidate: dict, project, quota: d
     return int(data["offers"])
 
 
-async def _process_offer_queue(bot: Bot, config: Settings, kwork, token) -> None:
-    """Отправить отклик лучшему кандидату из очереди.
+def _offer_budget_open(quota: dict) -> bool:
+    return (
+        quota["remaining"] > 0 and quota["daily_allowed"] > 0
+        and can_send_today(quota["remaining"], quota["days_left"])
+    )
 
-    Правка 03.11: вечерний слот убран - любой кандидат уходит через час
-    после находки, лучший по скору с надбавкой за бюджет (отклики в 21:00
-    почти не читали: 1 из 5 против 7 из 9 у ранних). Один отклик за проход
-    (10 мин), пока не кончится дневной бюджет от остатка коннектов.
-    """
-    if not (is_auto_enabled() and config.anthropic_api_key):
-        return
-    lane = ready_lane()
-    if not lane:
-        return
-    quota_state = get_quota()
-    remaining = MONTHLY_QUOTA - quota_state["responses_used"]
-    days_left = get_days_until_refill()
-    quota = quota_status(quota_state["responses_used"], quota_state["responses_used_today"], days_left)
-    if not quota["daily_allowed"] or not can_send_today(remaining, days_left):
-        logger.info(
-            "OfferQueue[%s]: есть кандидат, но дневной бюджет %d исчерпан "
-            "(остаток %d на %d дн.)",
-            lane, daily_budget(remaining, days_left), remaining, days_left,
-        )
-        return
 
-    # Закрытый заказ пропускаем в ТОМ ЖЕ проходе и берём следующего:
-    # 24.09 к вечеру были закрыты четыре кандидата из шести, и каждый
-    # съедал бы по 10 минут до следующего прохода.
-    for best in ranked_candidates(5):
-        project = await Project.objects().where(Project.id == best["db_id"]).first()
-        if not project or kw_id_from_url(project.url) != str(best["id"]):
-            logger.warning("OfferQueue: в БД нет совпадающего заказа %s", best["id"])
-            remove_candidate(best["id"])
+async def _check_offer_lane(kwork, token, candidate, project, quota, lane) -> int | None:
+    current = await _current_queue_offers(kwork, token, candidate, project, quota)
+    if current is None:
+        remove_candidate(candidate["id"])
+        return None
+    if (lane == "profile" and current >= FAST_OFFERS_LIMIT) or (
+        lane == "small" and not (is_small_fresh(candidate["price"], current) and small_lane_open())
+    ):
+        update_queued_offers(candidate["id"], current)
+        logger.info("OfferDeferred [%s]: %s, перед отправкой %d откликов", candidate["id"], lane, current)
+        return None
+    return current
+
+
+async def _try_candidate(bot, config, kwork, token, candidate, project, quota, lane) -> bool:
+    """Отправить из очереди один раз. Временная ошибка проверки оставляет кандидата в очереди."""
+    if not _offer_budget_open(quota):
+        return False
+    try:
+        current = await _check_offer_lane(kwork, token, candidate, project, quota, lane)
+        if current is None:
+            return False
+        return await _auto_offer_send(bot, config, project, candidate, current, kwork, token, quota, lane)
+    except _QueueCheckUnavailable as exc:
+        logger.warning("OfferQueueRetry [%s]: %s", candidate["id"], exc)
+        return False
+
+
+async def _process_offer_queue(bot, config, kwork, token, quota, attempted) -> None:
+    if not (is_auto_enabled() and config.anthropic_api_key and _offer_budget_open(quota)):
+        return
+    for lane, candidate in ready_candidates(5, attempted):
+        if not _offer_budget_open(quota):
+            break
+        project = await Project.objects().where(Project.id == candidate["db_id"]).first()
+        if not project or kw_id_from_url(project.url) != str(candidate["id"]):
+            logger.warning("OfferQueue: в БД нет совпадающего заказа %s", candidate["id"])
+            remove_candidate(candidate["id"])
             continue
-
-        try:
-            current = await _current_queue_offers(kwork, token, best, project, quota)
-            if current is None:
-                remove_candidate(best["id"])
-                continue
-            await _auto_offer_send(
-                bot, config, project, best, current, kwork, token, quota, lane=lane,
-            )
-        except _QueueCheckUnavailable as exc:
-            logger.warning("OfferQueueRetry [%s]: %s", best["id"], exc)
-            continue
-        remove_candidate(best["id"])
-        return
+        sent = await _try_candidate(bot, config, kwork, token, candidate, project, quota, lane)
+        if sent and lane == "fast":
+            break
 
 
 _LANE_LABEL = {
+    "profile": "профильный заказ на бота или API, отклик сразу",
     "small": "мелкий свежий заказ, отклик сразу",
     "fast": "лучший заказ за час после находки",
 }
@@ -720,7 +723,7 @@ _LANE_LABEL = {
 async def _auto_offer_send(
     bot: Bot, config: Settings, kw_project, candidate: dict, offers_count: int,
     kwork, token, quota: dict, lane: str,
-) -> None:
+) -> bool:
     """Сгенерировать и отправить отклик, затем отчитаться в Telegram.
 
     Отчёт обязателен: George должен видеть каждое слово, ушедшее от его
@@ -731,7 +734,7 @@ async def _auto_offer_send(
     kw_id = kw_id_from_url(kw_project.url)
     if not kw_id or kw_id != str(candidate["id"]):
         logger.warning("AutoOffer: не извлёк id из %s", kw_project.url)
-        return
+        return False
 
     # Правка 19.10: цену задаёт правило George (ниже бюджета), а не модель.
     # Модели её передаём заранее, чтобы в тексте не всплыла другая сумма.
@@ -753,15 +756,16 @@ async def _auto_offer_send(
         )
     except Exception as exc:
         logger.warning("AutoOffer: генерация провалилась [%s]: %s", title[:50], exc)
-        return
+        return False
 
     if offer and offer.get("decline"):
         # заказ вне стека: отклик-отказ не шлём, коннект и слот не тратятся
+        remove_candidate(kw_id)
         logger.info("AutoOfferDeclined [%s]: %s", title[:50], offer.get("decline_reason"))
-        return
+        return False
     if not offer or not offer.get("text"):
         logger.warning("AutoOffer: пустой ответ генератора [%s]", title[:50])
-        return
+        return False
 
     offer_text = offer["text"]
     if target_price:
@@ -778,37 +782,23 @@ async def _auto_offer_send(
         send_days = duration_for(send_price)
     send_days = max(1, min(send_days, 30))
 
-    try:
-        current = await _current_queue_offers(kwork, token, candidate, kw_project, quota)
-    except _QueueCheckUnavailable as exc:
-        if lane != "small":
-            raise
-        enqueue(candidate)
-        logger.warning("SmallFreshRetry [%s]: %s, отложен до проверки", kw_id, exc)
-        return
-    if current is None:
-        return
-    if lane == "small" and not (
-        is_small_fresh(price, current) and small_lane_open()
-        and can_send_today(quota["remaining"], quota["days_left"])
-    ):
-        enqueue(candidate)
-        logger.info("SmallFreshDeferred [%s]: %d откликов перед отправкой", kw_id, current)
-        return
-    if lane != "small" and not remove_candidate(kw_id):
-        return
+    if is_bot_paused() or not is_auto_enabled() or not _offer_budget_open(quota):
+        return False
+    current = await _check_offer_lane(kwork, token, candidate, kw_project, quota, lane)
+    if current is None or not remove_candidate(kw_id):
+        return False
     ok, detail = await send_offer(
         config=config, project_id=kw_id, description=offer_text,
         price=send_price, title=title, days=send_days,
     )
     if ok:
+        quota["remaining"] -= 1
         state = register_sent(kw_id, title, send_price, offer_text, lane=lane, offers_before_send=current)
         logger.info("AutoOfferSent [%s] %s за %s ₽ (%s), откликов было %d, отправлен %s",
                     kw_id, title[:50], send_price, lane, current, state["log"][0]["sent_at"])
         # Правка 02.10: раньше в строке «Цена» стоял бюджет заказа, а не цена
         # отклика, и лимит был константой 3 вместо реального бюджета дня.
-        remaining = MONTHLY_QUOTA - get_quota()["responses_used"]
-        day_budget = daily_budget(remaining, get_days_until_refill())
+        day_budget = daily_budget(quota["remaining"], quota["days_left"])
         url = kw_project.url or f"https://kwork.ru/projects/{kw_id}"
         await bot.send_message(
             chat_id=config.tg_group,
@@ -835,6 +825,7 @@ async def _auto_offer_send(
             ),
             disable_web_page_preview=True,
         )
+    return ok
 
 
 async def get_kwork_projects(bot: Bot, config: Settings):
@@ -856,12 +847,6 @@ async def get_kwork_projects(bot: Bot, config: Settings):
         await _process_pending_rechecks(bot, config, kwork, token)
     except Exception as exc:
         logger.warning("pending rechecks failed: %s", exc)
-
-    # После очереди лента обновит остаток коннектов для немедленных откликов.
-    try:
-        await _process_offer_queue(bot, config, kwork, token)
-    except Exception as exc:
-        logger.warning("offer queue failed: %s", exc)
 
     raw_projects = await kwork.api_request(
         method="post",
@@ -934,7 +919,7 @@ async def get_kwork_projects(bot: Bot, config: Settings):
                     "description": item.get("description"),
                     "price": item.get("price"),
                     "possible_price_limit": item.get("possible_price_limit"),
-                    "offers": item.get("offers", 0),
+                    "offers": item.get("offers"),
                     "time_left": item.get("time_left", 0),
                     "date_confirm": item.get("date_confirm", 0),
                     "status": item.get("status"),
@@ -987,7 +972,11 @@ async def get_kwork_projects(bot: Bot, config: Settings):
             "FreshnessCutoff: отсеяно %d/%d заказов старше %dч",
             stats_too_old, len(projects), MAX_ORDER_AGE_HOURS,
         )
-    projects = fresh_projects
+    # При нескольких находках сначала оценить профильные заявки с низкой конкуренцией.
+    projects = sorted(fresh_projects, key=lambda p: is_fresh_profile(
+        p.get("title") or "", p.get("description") or "", p.get("offers"),
+    ), reverse=True)
+    attempted = set()
 
     stats = {
         "total": len(projects),
@@ -1394,25 +1383,21 @@ async def get_kwork_projects(bot: Bot, config: Settings):
                     "budget_str": budget_str,
                     "price": price,
                     "score": score_result["score"],
-                    "offers": offers_count,
+                    "offers": project.get("offers"),
                     "buyer": ", ".join(buyer_achievements_names or []),
                     "is_ai": score_result.get("is_ai", False),
                     "scope_unclear": score_result.get("scope_unclear", False),
                     "site_category": score_result.get("site_category", "not_site"),
                 }
-                day_open = can_send_today(quota["remaining"], quota["days_left"])
-                if is_small_fresh(price, offers_count) and small_lane_open() and day_open:
-                    logger.info("SmallFresh [%s]: %d ₽, %d откликов", title[:50], price, offers_count)
-                    await _auto_offer_send(
-                        bot, config, kw_project, candidate, offers_count, kwork, token, quota, lane="small",
-                    )
+                day_open = _offer_budget_open(quota)
+                candidate["small_fresh"] = is_small_fresh(price, offers_count) and small_lane_open() and day_open
+                n = enqueue(candidate)
+                if day_open and is_fresh_profile(title, desc, project.get("offers")):
+                    attempted.add(str(candidate["id"]))
+                    logger.info("ProfileFresh [%s]: %d ₽, %d откликов", title[:50], price, offers_count)
+                    await _try_candidate(bot, config, kwork, token, candidate, kw_project, quota, "profile")
                 else:
-                    n = enqueue(candidate)
-                    waits = "" if day_open else ", лимит на сегодня выбран - ждёт нового дня"
-                    logger.info(
-                        "AutoOfferQueued [%s]: скор %d, %d ₽ — в окне %d кандидат(ов)%s",
-                        title[:50], score_result["score"], price, n, waits,
-                    )
+                    logger.info("AutoOfferQueued [%s]: скор %d, %d ₽, в очереди %d", title[:50], candidate["score"], price, n)
 
         # Генерация черновика отклика временно отключена — user разбирает
         # вручную в Claude-чате. Раскомментировать когда промпт доведём.
@@ -1437,6 +1422,11 @@ async def get_kwork_projects(bot: Bot, config: Settings):
         #         )
 
         await asyncio.sleep(random.choice([1, 2, 3]))
+
+    try:
+        await _process_offer_queue(bot, config, kwork, token, quota, attempted)
+    except Exception as exc:
+        logger.warning("offer queue failed: %s", exc)
 
     logger.info(
         "Kwork cycle: total=%d seen=%d status_hold=%d new=%d hard_reject=%d low_score=%d borderline=%d recommended=%d",

@@ -163,6 +163,64 @@ def is_my_stack(title: str, description: str) -> tuple[bool, str]:
     return True, f"мой стек: {ok.group(0)}"
 
 
+_BOT = r"(?:чат[\s-]?)?бот(?:а|у|ом|е|ы|ов|ам|ами|ах)?\b|(?:chat[\s-]?)?bots?\b"
+_PLATFORM = r"(?:telegram|телеграм\w*|тг|tg|vk|вк|max|макс|whatsapp|discord)[\s-]+"
+_BOT_SUBJECT = rf"(?:{_PLATFORM})?(?:{_BOT})"
+_BOT_TITLE = re.compile(rf"^(?:{_BOT_SUBJECT})|\b(?:парсер\s+или|аналог)\s+(?:{_BOT_SUBJECT})", re.I)
+_BOT_PURPOSE = re.compile(rf"^(?:{_BOT_SUBJECT})\s+(?:для|for)\b", re.I)
+_BOT_REQUEST = re.compile(
+    rf"\b(?:нужен|нужна|созда\w*|разработ\w*|написать|сдела\w*|доработ\w*|дописать|исправить|настро\w*|"
+    rf"build|create|develop|fix|extend|implement)\s+(?:(?:нов\w*|прост\w*|небольш\w*|готов\w*|"
+    rf"существующ\w*|аналог|a|an|the|existing|new|simple)\s+){{0,3}}(?:{_BOT_SUBJECT})", re.I,
+)
+_API = re.compile(r"\b(?:api|апи|webhooks?|вебхук\w*|rest|graphql)\b", re.I)
+_API_REQUEST = re.compile(
+    r"\b(?:созда\w*|разработ\w*|доработ\w*|написать|подключ\w*|настро\w*|реализова\w*|"
+    r"build|create|develop|implement|connect|configure|fix)\s+(?:(?:a|an|the|rest|внешн\w*)[\s-]+){0,2}"
+    r"(?:api|апи|webhooks?|вебхук\w*)\b", re.I,
+)
+_EXCHANGE = re.compile(
+    r"\b(?:интеграц\w*|интегрир\w*|синхрони\w*|подключ\w*|связать|связк\w*|выгруз\w*|"
+    r"обмен\w*\s+данн\w*|передач\w*\s+(?:данн\w*|заявок|заказов)|перепост\w*|автопост\w*|"
+    r"integrat\w*|connect\w*|sync(?:hroni[sz]\w*)?)\b", re.I,
+)
+_EXCHANGE_REQUEST = re.compile(
+    r"\b(?:интегрировать|синхронизировать|подключить|связать|выгружать|передавать|"
+    r"integrate|sync|connect|(?:нужна|требуется)\s+(?:интеграция|синхронизация|выгрузка))\b", re.I,
+)
+_SYSTEM = re.compile(r"\b(?:crm|срм|erp|сайт\w*|таблиц\w*|касс\w*|магазин\w*|склад\w*|систем\w*)\b", re.I)
+_SECURITY_TEST = re.compile(r"\b(?:пентест\w*|pentest\w*|security\s+test\w*)\b", re.I)
+_OTHER_SERVICE = re.compile(
+    r"\b(?:тестиров\w*|testing|аудит\w*|продвижени\w*|раскрутк\w*|"
+    r"реклам\w*|дизайн\w*|логотип\w*|текст\w*\s+для|маркетинг\w*|презентаци\w*|"
+    r"ручн\w*\s+(?:сбор|поиск|проверк\w*)|собрать\s+(?:вручную|базу|контакты)|"
+    r"marketing|promot\w*|design)\b", re.I,
+)
+
+
+def is_priority_profile(title: str, description: str) -> bool:
+    """Определяет предмет уже отобранного заказа для немедленного отклика."""
+    title = title.strip()
+    if _SECURITY_TEST.search(title):
+        return False
+    if _OTHER_SERVICE.search(title) and not (_BOT_REQUEST.match(title) or _BOT_PURPOSE.match(title)):
+        return False
+    # В длинном ТЗ бот или API могут быть одним пунктом разработки целой
+    # платформы. Для общего заголовка судим по постановке задачи в начале.
+    intro = description[:360]
+    task = title + "\n" + intro
+    if _BOT_TITLE.search(title) or _BOT_REQUEST.search(task) or _API_REQUEST.search(task):
+        return True
+    if _EXCHANGE.search(title):
+        return bool(_API.search(title + "\n" + description) or _SYSTEM.search(title)
+                    or _MY_LANG.search(description))
+    # Для общего заголовка нужно запрошенное действие. Перечисление «склад,
+    # печать, продажи и интеграции с API» в описании ERP ничего не обещает.
+    exchange = _EXCHANGE if _API.search(title) else _EXCHANGE_REQUEST
+    return any(_API.search(part) and exchange.search(part)
+               for part in re.split(r"[!?;\n]|\.\s", intro))
+
+
 def _load() -> dict:
     if not os.path.exists(STATE_FILE):
         return {"enabled": False, "date": "", "sent_today": 0, "log": []}
@@ -224,7 +282,7 @@ def can_send_today(remaining: int | None = None, days_left: int | None = None) -
 # слот 21:00 МСК плюс быстрая очередь для крупных (24.09 крупные к вечеру уже
 # закрывались). Замер 19.10-03.11 по readStatus: крупные через час - прочитано
 # 3 из 3, мелкие сразу - 4 из 6, вечерний слот - 1 из 5. К 21:00 на заказе уже
-# 100-200 откликов, и наш тонет. Поэтому слот убран: любой кандидат уходит
+# 100-200 откликов, и наш тонет. Поэтому обычное окно открывается
 # через FAST_DELAY_MIN после находки (час - чтобы выбрать лучшего, если
 # подходящие придут почти одновременно), в пределах дневного бюджета.
 # Непопавшие ждут, протухшие через сутки выбрасываются.
@@ -240,6 +298,8 @@ FAST_DELAY_MIN = 60
 SMALL_PRICE = 10_000
 SMALL_MAX_OFFERS = 10
 SMALL_PER_DAY = 1
+# Профильные боты и API идут сразу до этого порога при любом бюджете.
+FAST_OFFERS_LIMIT = 20
 
 
 # === Цена отклика (правка 19.10, по решению George) ===
@@ -265,6 +325,13 @@ def offer_price(budget: int | None) -> int | None:
 
 def is_small_fresh(price: int | None, offers: int | None) -> bool:
     return 0 < (price or 0) <= SMALL_PRICE and (offers or 0) < SMALL_MAX_OFFERS
+
+
+def is_fresh_profile(title: str, description: str, offers: int | None) -> bool:
+    return (
+        type(offers) is int and 0 <= offers < FAST_OFFERS_LIMIT
+        and is_priority_profile(title, description)
+    )
 
 
 def small_lane_open() -> bool:
@@ -306,23 +373,41 @@ def _is_stale(candidate: dict) -> bool:
     return _age_sec(candidate) > STALE_HOURS * 3600
 
 
-def ready_lane() -> str | None:
-    """Готова ли очередь отправлять: "fast", когда кандидат пролежал FAST_DELAY_MIN."""
-    fresh = [c for c in (get_state().get("queue") or []) if not _is_stale(c)]
-    if any(_age_sec(c) >= FAST_DELAY_MIN * 60 for c in fresh):
-        return "fast"
-    return None
-
-
-def ranked_candidates(limit: int) -> list[dict]:
-    """Оставить кандидатов в очереди, пока Kwork не подтвердит их состояние."""
+def ready_candidates(limit: int, attempted: set[str]) -> list[tuple[str, dict]]:
+    """Профильные и мелкие заказы доступны сразу, остальные после открытия часового окна."""
     state = get_state()
     queue = state.get("queue") or []
     fresh = [c for c in queue if not _is_stale(c)]
     if len(fresh) != len(queue):
         state["queue"] = fresh
         _save(state)
-    return sorted(fresh, key=_rank, reverse=True)[:limit]
+    window_open = any(_age_sec(c) >= FAST_DELAY_MIN * 60 for c in fresh)
+    small_available = state.get("small_today", 0) < SMALL_PER_DAY
+    ready = []
+    for c in fresh:
+        if str(c["id"]) in attempted:
+            continue
+        if is_fresh_profile(c["title"], c.get("desc", ""), c.get("offers")):
+            lane = "profile"
+        elif small_available and c.get("small_fresh") and is_small_fresh(c["price"], c.get("offers")):
+            lane = "small"
+        elif window_open:
+            lane = "fast"
+        else:
+            continue
+        ready.append((lane, c))
+    priority = {"profile": 2, "small": 1, "fast": 0}
+    ready.sort(key=lambda item: (priority[item[0]], _rank(item[1])), reverse=True)
+    return ready[:limit]
+
+
+def update_queued_offers(project_id, offers: int) -> None:
+    state = get_state()
+    for c in state.get("queue") or []:
+        if str(c["id"]) == str(project_id):
+            c["offers"] = offers
+            _save(state)
+            return
 
 
 def remove_candidate(project_id) -> bool:
