@@ -14,9 +14,11 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramServerError,
 )
-from aiogram.methods import AnswerCallbackQuery, Response, TelegramMethod
+from aiogram.methods import AnswerCallbackQuery, GetUpdates, Response, TelegramMethod
 from aiogram.methods.base import TelegramType
 from aiogram.utils.backoff import Backoff, BackoffConfig
+
+from app.config_reader import Settings
 
 logger: logging.Logger = logging.getLogger(__name__)
 DEFAULT_MAX_RETRIES: Final[int] = 7
@@ -26,13 +28,15 @@ class RetryRequestMiddleware(BaseRequestMiddleware):
     backoff_config: BackoffConfig
     max_retries: int
 
-    __slots__ = ("backoff_config", "max_retries")
+    __slots__ = ("config", "backoff_config", "max_retries")
 
     def __init__(
         self,
+        config: Settings,
         backoff_config: BackoffConfig = DEFAULT_BACKOFF_CONFIG,
         max_retries: int = DEFAULT_MAX_RETRIES,
     ) -> None:
+        self.config = config
         self.backoff_config = backoff_config
         self.max_retries = max_retries
 
@@ -48,7 +52,11 @@ class RetryRequestMiddleware(BaseRequestMiddleware):
         while True:
             retries += 1
             try:
-                return await make_request(bot, method)
+                result = await make_request(bot, method)
+                if isinstance(method, GetUpdates) and not result and not self.config.telegram_ready:
+                    self.config.telegram_ready = True
+                    logger.info("Telegram подключён, очередь команд разобрана")
+                return result
             except TelegramRetryAfter as e:
                 if isinstance(method, AnswerCallbackQuery):
                     raise
@@ -63,6 +71,8 @@ class RetryRequestMiddleware(BaseRequestMiddleware):
                 await asyncio.sleep(e.retry_after)
 
             except (TelegramServerError, RestartingTelegram, TelegramNetworkError) as e:
+                if isinstance(method, GetUpdates):
+                    self.config.telegram_ready = False
                 if retries == self.max_retries:
                     raise
                 logger.error(

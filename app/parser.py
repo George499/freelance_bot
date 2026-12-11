@@ -685,7 +685,7 @@ async def _check_offer_lane(kwork, token, candidate, project, quota, lane) -> in
 
 async def _try_candidate(bot, config, kwork, token, candidate, project, quota, lane) -> bool:
     """Отправить из очереди один раз. Временная ошибка проверки оставляет кандидата в очереди."""
-    if not _offer_budget_open(quota):
+    if not config.telegram_ready or not _offer_budget_open(quota):
         return False
     try:
         current = await _check_offer_lane(kwork, token, candidate, project, quota, lane)
@@ -782,7 +782,7 @@ async def _auto_offer_send(
         send_days = duration_for(send_price)
     send_days = max(1, min(send_days, 30))
 
-    if is_bot_paused() or not is_auto_enabled() or not _offer_budget_open(quota):
+    if not config.telegram_ready or is_bot_paused() or not is_auto_enabled() or not _offer_budget_open(quota):
         return False
     current = await _check_offer_lane(kwork, token, candidate, kw_project, quota, lane)
     if current is None or not remove_candidate(kw_id):
@@ -833,6 +833,9 @@ async def get_kwork_projects(bot: Bot, config: Settings):
     if is_bot_paused():
         logger.info("BotPaused: Kwork-цикл пропущен")
         return
+    if not config.telegram_ready and not is_auto_enabled():
+        logger.info("Ожидаю Telegram для ручной отправки карточек Kwork")
+        return
 
     kwork = Kwork(
         login=config.kw_login,
@@ -844,7 +847,8 @@ async def get_kwork_projects(bot: Bot, config: Settings):
 
     # Волна 5c: сначала отрабатываем отложенные авто-замеры динамики откликов.
     try:
-        await _process_pending_rechecks(bot, config, kwork, token)
+        if config.telegram_ready:
+            await _process_pending_rechecks(bot, config, kwork, token)
     except Exception as exc:
         logger.warning("pending rechecks failed: %s", exc)
 

@@ -43,6 +43,8 @@ class Settings(BaseSettings):
     # Опциональный прокси для Bot API (CF Worker и т.п.)
     # если задан — aiogram пойдёт через него вместо api.telegram.org.
     tg_api_url: Optional[str] = None
+    telegram_unix_socket: Optional[str] = None
+    telegram_ready: bool = False
 
     # Опциональный прокси для Anthropic API (CF Worker).
     # Само поле в коде не используется — anthropic SDK читает env-переменную

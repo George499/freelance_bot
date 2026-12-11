@@ -4,9 +4,45 @@ from contextlib import ExitStack
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
-from app import auto_offer, parser
+from aiogram.exceptions import TelegramNetworkError
+from aiogram.methods import GetMe, GetUpdates
+
+from app import __main__ as service, auto_offer, parser
+
+
+class PollingRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_network_failure_starts_kwork_once_and_preserves_commands(self):
+        config = SimpleNamespace(tg_admin=1, anthropic_api_key="test")
+        scheduler = Mock()
+        bot = AsyncMock()
+        bot.me.side_effect = [TelegramNetworkError(method=GetMe(), message="offline"),
+                              SimpleNamespace(username="test")]
+
+        async def offline(delay):
+            scheduler.start.assert_called_once()
+            self.assertEqual(scheduler.add_job.call_args.args[0], parser.get_kwork_projects)
+            self.assertFalse(config.telegram_ready)
+
+        with patch.object(service, "database_connection", new_callable=AsyncMock), \
+                patch.object(service.asyncio, "sleep", side_effect=offline):
+            await service.on_startup(bot, "", scheduler, config)
+
+        scheduler.start.assert_called_once()
+        self.assertEqual(scheduler.add_job.call_count, 2)
+        bot.delete_webhook.assert_awaited_once_with(drop_pending_updates=False)
+        self.assertFalse(config.telegram_ready)
+        middleware = service.RetryRequestMiddleware(config, max_retries=1)
+        updates = GetUpdates()
+        request = AsyncMock(side_effect=[[object()], [], TelegramNetworkError(method=updates, message="offline")])
+        await middleware(request, bot, updates)
+        self.assertFalse(config.telegram_ready)
+        await middleware(request, bot, updates)
+        self.assertTrue(config.telegram_ready)
+        with self.assertRaises(TelegramNetworkError):
+            await middleware(request, bot, updates)
+        self.assertFalse(config.telegram_ready)
 
 
 class OfferRoutingTests(unittest.IsolatedAsyncioTestCase):
@@ -26,7 +62,7 @@ class OfferRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.cards = {}
         self.kwork = SimpleNamespace(api_request=AsyncMock(side_effect=self.read_card))
         self.bot = SimpleNamespace(send_message=AsyncMock())
-        self.config = SimpleNamespace(anthropic_api_key="test", tg_group=1, tg_topic_id=2)
+        self.config = SimpleNamespace(anthropic_api_key="test", tg_group=1, tg_topic_id=2, telegram_ready=True)
         self.quota = parser.quota_status(22, 0, 4)  # 8 коннектов, 2 отправки за день.
 
     def add(self, number, title="Telegram-бот для записи клиентов", price=20000, offers=15):
@@ -103,6 +139,19 @@ class OfferRoutingTests(unittest.IsolatedAsyncioTestCase):
 
         self.send.assert_awaited_once()
         self.assertEqual(auto_offer.get_state()["queue"], [])
+
+    async def test_pending_telegram_startup_preserves_profile_for_recheck(self):
+        candidate, project = self.add(7)
+        self.config.telegram_ready = False
+        self.assertFalse(await self.attempt(candidate, project))
+        self.generate.assert_not_awaited()
+        self.send.assert_not_awaited()
+        self.assertEqual(auto_offer.queue_size(), 1)
+
+        self.config.telegram_ready = True
+        await self.run_queue([project])
+        self.send.assert_awaited_once()
+        self.assertEqual(auto_offer.queue_size(), 0)
 
     async def test_no_quota_and_already_submitted_candidate_spend_nothing(self):
         candidate, project = self.add(6)

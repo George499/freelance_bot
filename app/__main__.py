@@ -2,14 +2,16 @@ import asyncio
 import logging
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.bot import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter, TelegramServerError
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+from aiohttp import ClientConnectionError, UnixConnector
 from aiohttp.web import run_app
 from aiohttp.web_app import Application
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -22,6 +24,22 @@ from app.db.tables import PROJECT_TABLES
 from app.parser import get_kwork_projects, get_upwork_projects
 from app.web.routes import create_offer, get_offers, home
 from app.bot.quota_handlers import quota_router
+
+
+class _TelegramConnector(UnixConnector):
+    """SSH передаёт поток до Bot API. TLS и проверка сертификата остаются здесь."""
+
+    async def _create_connection(self, req, traces, timeout):
+        if (req.url.scheme, req.host, req.port) != ("https", "api.telegram.org", 443):
+            raise ClientConnectionError("Unexpected Telegram API destination")
+        try:
+            _, protocol = await asyncio.get_running_loop().create_unix_connection(
+                self._factory, self.path, ssl=True, server_hostname=req.host,
+            )
+        except OSError as exc:
+            raise ClientConnectionError(str(exc)) from exc
+        return protocol
+
 
 def _migrate_sqlite_columns() -> None:
     """
@@ -90,40 +108,42 @@ async def database_connection(config: Settings, close=False, persist=True) -> No
 async def on_startup(
     bot: Bot, base_url: str, scheduler: AsyncIOScheduler, config: Settings
 ):
-    await bot.me()
-
     use_polling = not bool(base_url)
     webhook_url = "" if use_polling else "{url}/webhook".format(url=base_url)
 
+    await database_connection(config, persist=True)
+    config.telegram_ready = False
+    scheduler.add_job(
+        get_kwork_projects, "interval", minutes=10, kwargs={"bot": bot, "config": config},
+        next_run_time=datetime.now() + timedelta(seconds=45),
+    )
+    scheduler.start()
+
     if use_polling:
-        # Polling: убираем webhook чтобы TG не пытался слать апдейты на старый URL.
-        await bot.delete_webhook(drop_pending_updates=True)
+        # Kwork уже собирает очередь. Сохраняем команды управления, включая /pause.
+        while True:
+            try:
+                me = await bot.me()
+                await bot.delete_webhook(drop_pending_updates=False)
+                break
+            except (TelegramNetworkError, TelegramServerError, TelegramRetryAfter) as exc:
+                delay = exc.retry_after if isinstance(exc, TelegramRetryAfter) else 30
+                logging.warning("Telegram недоступен (%s), повтор через %d с. Kwork собирает очередь.",
+                                type(exc).__name__, delay)
+                await asyncio.sleep(delay)
     else:
+        me = await bot.me()
         webhook_info = await bot.get_webhook_info()
         if webhook_info.url != webhook_url:
             await bot.delete_webhook(drop_pending_updates=True)
-
-    config.bot_username = bot._me.username
-
-    await database_connection(config, persist=True)
-
-    if not use_polling:
         await bot.set_webhook(webhook_url)
 
-    jobs = [
-        {"func": get_upwork_projects, "minutes": 15},
-        {"func": get_kwork_projects, "minutes": 10},
-    ]
-
-    for job in jobs:
-        scheduler.add_job(
-            func=job.get("func"),
-            trigger="interval",
-            minutes=job.get("minutes"),
-            kwargs={"bot": bot, "config": config},
-        )
-
-    scheduler.start()
+    config.bot_username = me.username
+    # В polling перед отправкой дождёмся обработки накопившихся команд.
+    config.telegram_ready = not use_polling
+    scheduler.add_job(
+        get_upwork_projects, "interval", minutes=15, kwargs={"bot": bot, "config": config},
+    )
 
     # Notify admin that the bot is up and which code version is loaded
     try:
@@ -153,7 +173,12 @@ async def on_shutdown(config: Settings, scheduler: AsyncIOScheduler):
 
 
 def create_bot(config: Settings) -> Bot:
-    if config.tg_api_url:
+    if config.telegram_unix_socket:
+        session = AiohttpSession()
+        session._connector_type = _TelegramConnector
+        session._connector_init = {"path": config.telegram_unix_socket}
+        logging.getLogger(__name__).info("Telegram Bot API через закрытый сокет")
+    elif config.tg_api_url:
         api_server = TelegramAPIServer.from_base(config.tg_api_url.rstrip("/"))
         session = AiohttpSession(api=api_server)
         logging.getLogger(__name__).info(
@@ -161,7 +186,7 @@ def create_bot(config: Settings) -> Bot:
         )
     else:
         session = AiohttpSession()
-    session.middleware(RetryRequestMiddleware())
+    session.middleware(RetryRequestMiddleware(config))
 
     return Bot(
         token=config.tg_token,
@@ -178,7 +203,8 @@ def _build_dispatcher(config: Settings, bot: Bot) -> tuple[Dispatcher, AsyncIOSc
     dp["base_url"] = config.app_base_url
     dp["config"] = config
 
-    dp.startup.register(on_startup)
+    if config.app_base_url:
+        dp.startup.register(on_startup)
     dp.shutdown.register(on_shutdown)
 
     dp.include_router(router)
@@ -191,8 +217,10 @@ def _build_dispatcher(config: Settings, bot: Bot) -> tuple[Dispatcher, AsyncIOSc
 
 async def _run_polling(config: Settings) -> None:
     bot = create_bot(config)
-    dp, _ = _build_dispatcher(config, bot)
+    dp, scheduler = _build_dispatcher(config, bot)
     logging.getLogger(__name__).info("Стартую в режиме long polling")
+    # При недоступном Telegram процесс должен принимать SIGTERM до входа в polling.
+    await on_startup(bot, config.app_base_url, scheduler, config)
     await dp.start_polling(bot)
 
 
