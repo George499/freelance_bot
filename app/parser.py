@@ -782,9 +782,9 @@ async def _auto_offer_send(
         send_days = duration_for(send_price)
     send_days = max(1, min(send_days, 30))
 
+    current = await _check_offer_lane(kwork, token, candidate, kw_project, quota, lane)
     if not config.telegram_ready or is_bot_paused() or not is_auto_enabled() or not _offer_budget_open(quota):
         return False
-    current = await _check_offer_lane(kwork, token, candidate, kw_project, quota, lane)
     if current is None or not remove_candidate(kw_id):
         return False
     ok, detail = await send_offer(

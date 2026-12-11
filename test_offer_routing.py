@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from contextlib import ExitStack
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -9,7 +9,23 @@ from unittest.mock import AsyncMock, Mock, patch
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.methods import GetMe, GetUpdates
 
-from app import __main__ as service, auto_offer, parser
+from app import __main__ as service, auto_offer, parser, quota
+
+
+class QuotaTests(unittest.TestCase):
+    def test_midnight_moscow_refill_does_not_reset_balance_a_day_early(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(quota, "QUOTA_FILE", str(Path(directory) / "quota.json")), \
+                patch.object(quota, "datetime", wraps=datetime) as clock:
+            now = datetime(2026, 12, 11, 20, 59, tzinfo=timezone.utc)
+            clock.now.side_effect = lambda tz=None: now.astimezone(tz) if tz else now.replace(tzinfo=None)
+            quota.sync_from_api(30, 18, 1797022800)  # 12 декабря, 00:00 МСК
+            state = quota.get_quota()
+            self.assertEqual(state["next_refill_date"], "2026-12-12")
+            self.assertEqual(state["responses_used"], 12)
+            self.assertEqual(quota.get_days_until_refill(), 1)
+            now += timedelta(minutes=1)
+            self.assertEqual(quota.get_quota()["responses_used"], 0)
 
 
 class PollingRecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -152,6 +168,19 @@ class OfferRoutingTests(unittest.IsolatedAsyncioTestCase):
         await self.run_queue([project])
         self.send.assert_awaited_once()
         self.assertEqual(auto_offer.queue_size(), 0)
+
+    async def test_disconnect_during_last_card_check_keeps_candidate(self):
+        candidate, project = self.add(8)
+
+        def read_card(**kwargs):
+            if self.kwork.api_request.await_count == 2:
+                self.config.telegram_ready = False
+            return self.read_card(**kwargs)
+
+        self.kwork.api_request.side_effect = read_card
+        self.assertFalse(await self.attempt(candidate, project))
+        self.send.assert_not_awaited()
+        self.assertEqual(auto_offer.queue_size(), 1)
 
     async def test_no_quota_and_already_submitted_candidate_spend_nothing(self):
         candidate, project = self.add(6)

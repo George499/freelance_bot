@@ -10,7 +10,7 @@ Kwork использует rolling-период: квота пополняетс
 
 import json
 import os
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Dict, Optional
 
 QUOTA_FILE = os.path.join("app", "db", "database", "quota.json")
@@ -19,6 +19,8 @@ QUOTA_FILE = os.path.join("app", "db", "database", "quota.json")
 MONTHLY_QUOTA = 30
 # Период длится 30 дней (rolling от даты пополнения)
 QUOTA_PERIOD_DAYS = 30
+# Пополнение в полночь по Москве приходится на предыдущую дату на сервере в UTC.
+KWORK_TZ = timezone(timedelta(hours=3))
 
 
 def _default_state() -> dict:
@@ -104,12 +106,13 @@ def get_quota() -> dict:
     if next_refill_str:
         try:
             next_refill = date.fromisoformat(next_refill_str)
-            if today >= next_refill:
+            refill_today = datetime.now(KWORK_TZ).date()
+            if refill_today >= next_refill:
                 # Период закончился — сбрасываем счётчик и двигаем дату
                 state["responses_used"] = 0
                 # Новая дата пополнения = предыдущая + 30 дней (или от сегодня если сильно отстали)
                 new_refill = max(next_refill + timedelta(days=QUOTA_PERIOD_DAYS),
-                                 today + timedelta(days=QUOTA_PERIOD_DAYS))
+                                 refill_today + timedelta(days=QUOTA_PERIOD_DAYS))
                 state["next_refill_date"] = new_refill.isoformat()
                 changed = True
         except ValueError:
@@ -199,7 +202,7 @@ def sync_from_api(
     if update_time:
         state["api_update_time"] = int(update_time)
         state["next_refill_date"] = (
-            datetime.fromtimestamp(int(update_time)).date().isoformat()
+            datetime.fromtimestamp(int(update_time), KWORK_TZ).date().isoformat()
         )
     save_quota(state)
     return state
@@ -242,7 +245,7 @@ def get_days_until_refill() -> int:
         return QUOTA_PERIOD_DAYS
     try:
         next_refill = date.fromisoformat(next_refill_str)
-        diff = (next_refill - date.today()).days
+        diff = (next_refill - datetime.now(KWORK_TZ).date()).days
         return max(0, diff)
     except ValueError:
         return QUOTA_PERIOD_DAYS
